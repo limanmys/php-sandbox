@@ -306,7 +306,7 @@ function limanInternalRequest($url, $data, $server_id = null, $extension_id = nu
     $server_id = ($server_id) ? $server_id : server()->id;
     $extension_id = ($extension_id) ? $extension_id : $limanData["extension"]["id"];
     try {
-        $response = $client->request('POST', sprintf('https://127.0.0.1/lmn/private/%s', $url), [
+        $response = $client->request('POST', sprintf('https://127.0.0.1:3001/lmn/private/%s', $url), [
             'headers' => [
                 'Accept'     => 'application/json',
             ],
