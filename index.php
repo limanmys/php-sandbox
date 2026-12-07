@@ -215,15 +215,77 @@ function navigate($name, $params = [])
     return str_replace("//", "/", (string) $limanData["navigationRoute"] . '/' . $name . $args);
 }
 
+/**
+ * Returns a compiled-template cache directory that only this process' user can write.
+ * Compiled Blade templates are PHP that gets executed, so a directory created or
+ * writable by anyone else (e.g. pre-created in the shared /tmp) would let them
+ * run code as this extension's user.
+ */
+function limanBladeCacheDir()
+{
+    global $limanData;
+    $path = sys_get_temp_dir() . "/" . $limanData["extension"]["id"];
+
+    if (!file_exists($path) && !is_link($path)) {
+        @mkdir($path, 0700);
+    }
+
+    if (limanIsPrivateDir($path)) {
+        return $path;
+    }
+
+    // Unsafe or unusable shared path: fall back to a fresh, unpredictable directory.
+    $fallback = sys_get_temp_dir() . "/liman-blade-" . bin2hex(random_bytes(16));
+    if (!@mkdir($fallback, 0700) || !limanIsPrivateDir($fallback)) {
+        abort("Görünüm önbelleği oluşturulamadı", 500);
+    }
+
+    return $fallback;
+}
+
+function limanIsPrivateDir($path)
+{
+    clearstatcache(true, $path);
+    $stat = @lstat($path);
+    if ($stat === false || is_link($path) || !is_dir($path)) {
+        return false;
+    }
+
+    // Not writable by group or others.
+    if (($stat['mode'] & 0022) !== 0) {
+        return false;
+    }
+
+    // Owned by the user running this process.
+    $uid = limanCurrentUid();
+    if ($uid === null || $stat['uid'] !== $uid) {
+        return false;
+    }
+
+    return true;
+}
+
+function limanCurrentUid()
+{
+    if (function_exists('posix_geteuid')) {
+        return posix_geteuid();
+    }
+
+    // Without the posix extension, a file we just created is owned by our euid.
+    $probe = @tempnam(sys_get_temp_dir(), 'liman-uid-');
+    if ($probe === false) {
+        return null;
+    }
+    $uid = @fileowner($probe);
+    @unlink($probe);
+
+    return $uid === false ? null : $uid;
+}
+
 function view($name, $params = [])
 {
     global $limanData;
-    $path = "/tmp/" . $limanData["extension"]["id"];
-    if (!is_dir($path)) {
-        mkdir($path);
-    }
-
-    $blade = new Blade([dirname((string) $limanData["functionsPath"]), __DIR__ . "/views/"], $path);
+    $blade = new Blade([dirname((string) $limanData["functionsPath"]), __DIR__ . "/views/"], limanBladeCacheDir());
     return $blade->run($name, $params);
 }
 
@@ -516,10 +578,11 @@ function checkTask()
 function download($path)
 {
     global $limanData;
+    // No token in the URL: it would leak into access logs, browser history and
+    // Referer headers. Browsers authenticate the download with the token cookie.
     $object = [
         "server_id" => server()->id,
         "extension_id" => $limanData["extension"]["id"],
-        "token" => $limanData["token"],
         "path" => $path
     ];
     return "/engine/download/?" . http_build_query($object);
@@ -534,9 +597,50 @@ function stringIsJson(string $string)
     return false;
 }
 
+/**
+ * Sandbox endpoints that extensions (e.g. toolkit RemoteTask) are allowed to call directly.
+ */
+const LIMAN_SANDBOX_CALLABLE_FUNCTIONS = ['runtask', 'checktask'];
+
+/**
+ * Returns the lowercase names of the user functions defined since $before,
+ * keeping only the ones declared in the extension's own files (vendor excluded).
+ */
+function limanExtensionFunctions(array $before)
+{
+    $extensionDir = realpath(getPath(''));
+    if ($extensionDir === false) {
+        return [];
+    }
+    $extensionDir = rtrim($extensionDir, '/') . '/';
+    $vendorDir = $extensionDir . 'vendor/';
+
+    $allowed = [];
+    foreach (array_diff(get_defined_functions()['user'], $before) as $name) {
+        $file = (new ReflectionFunction($name))->getFileName();
+        $file = $file ? realpath($file) : false;
+        if ($file === false || !str_starts_with($file, $extensionDir) || str_starts_with($file, $vendorDir)) {
+            continue;
+        }
+        $allowed[] = strtolower($name);
+    }
+
+    return $allowed;
+}
+
+$limanFunctionsBefore = get_defined_functions()['user'];
+
 if (is_file($limanData["functionsPath"])) {
     include($limanData["functionsPath"]);
 }
+
+// Only functions declared by the extension itself may be invoked by name.
+// PHP built-ins, sandbox internals and composer-loaded helpers must not be reachable.
+$limanCallableFunctions = array_merge(
+    limanExtensionFunctions($limanFunctionsBefore),
+    LIMAN_SANDBOX_CALLABLE_FUNCTIONS
+);
+unset($limanFunctionsBefore);
 
 if (is_file(getPath('vendor/autoload.php'))) {
     require_once getPath('vendor/autoload.php');
@@ -545,8 +649,14 @@ if (is_file(getPath('vendor/autoload.php'))) {
     }
 }
 
-if (function_exists($limanData["function"])) {
-    echo call_user_func($limanData["function"]);
+$limanTargetFunction = (string) $limanData["function"];
+
+if (
+    preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $limanTargetFunction)
+    && in_array(strtolower($limanTargetFunction), $limanCallableFunctions, true)
+    && function_exists($limanTargetFunction)
+) {
+    echo call_user_func($limanTargetFunction);
 } elseif (is_file(getPath("routes.php"))) {
     $routes = include getPath('routes.php');
     if (isset($routes[$limanData["function"]])) {
