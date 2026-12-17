@@ -561,18 +561,66 @@ function sendLog($title, $message, $data = [])
     ]);
 }
 
+/**
+ * Task attributes come from the browser and end up in shell commands through
+ * the toolkit's Formatter, which substitutes one attribute after another: a
+ * value carrying another attribute's placeholder (":name:" is inserted without
+ * escaping) would be expanded by the next substitution and break out of its
+ * quotes. Only scalar values that contain no attribute placeholder are allowed.
+ */
+function limanTaskAttributes()
+{
+    $decoded = json_decode((string) request('attributes'), true);
+    if ($decoded === null) {
+        return [];
+    }
+    if (!is_array($decoded)) {
+        abort("Geçersiz görev parametreleri.", 400);
+    }
+
+    $attributes = [];
+    foreach ($decoded as $key => $value) {
+        if (!is_string($key) || !preg_match('/^[A-Za-z0-9_]{1,64}$/', $key)) {
+            abort("Geçersiz görev parametreleri.", 400);
+        }
+        if (is_bool($value) || is_int($value) || is_float($value)) {
+            $value = (string) $value;
+        }
+        if (!is_string($value)) {
+            abort("Geçersiz görev parametreleri.", 400);
+        }
+        $attributes[$key] = $value;
+    }
+
+    foreach ($attributes as $value) {
+        foreach (array_keys($attributes) as $key) {
+            if (str_contains($value, ':' . $key . ':') || str_contains($value, '{:' . $key . '}')) {
+                abort("Geçersiz görev parametreleri.", 400);
+            }
+        }
+    }
+
+    return $attributes;
+}
+
+function limanTaskName()
+{
+    $taskName = (string) request('name');
+    if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*(\\\\[A-Za-z_][A-Za-z0-9_]*)*$/', $taskName)) {
+        abort("Geçersiz görev.", 400);
+    }
+
+    return $taskName;
+}
+
 function runTask()
 {
-    $taskName = request('name');
-    $attributes = (array) json_decode((string) request('attributes'));
-    return respond(TaskManager::get($taskName, $attributes)->run());
+    return respond(TaskManager::get(limanTaskName(), limanTaskAttributes())->run());
 }
 
 function checkTask()
 {
-    $taskName = request('name');
-    $attributes = (array) json_decode((string) request('attributes'));
-    return respond(TaskManager::get($taskName, $attributes)->check());
+    return respond(TaskManager::get(limanTaskName(), limanTaskAttributes())->check());
 }
 
 function download($path)
