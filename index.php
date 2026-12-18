@@ -665,8 +665,17 @@ function limanExtensionFunctions(array $before)
 
     $allowed = [];
     foreach (array_diff(get_defined_functions()['user'], $before) as $name) {
-        $file = (new ReflectionFunction($name))->getFileName();
-        $file = $file ? realpath($file) : false;
+        $rawFile = (new ReflectionFunction($name))->getFileName();
+
+        // Encrypted extensions are decrypted by their liman.so and compiled from a
+        // string, so their functions have no file on disk (e.g. "Unknown"). They can
+        // only come from loading the extension's own functions file, so allow them.
+        if (!is_string($rawFile) || $rawFile === '' || !is_file($rawFile)) {
+            $allowed[] = strtolower($name);
+            continue;
+        }
+
+        $file = realpath($rawFile);
         if ($file === false || !str_starts_with($file, $extensionDir) || str_starts_with($file, $vendorDir)) {
             continue;
         }
